@@ -836,45 +836,46 @@ def get_internal_user_id(external_user_id : str, session : Session):
     except:
         return False, "Failed to insert user " + str(external_user_id) + " into table " + str(users_table_name) + " due to error: " + traceback.format_exc()
 
-def get_entity_type_text(
+def resolve_feedback_entity_type(
     entity_type_id: int,
     session: Session,
     type_name: str | None = None,
     user_id: UUID | None = None,
 ):
-    entity_type_table_name = get_complete_table_name("entity_type")
-    entity_type_table = get_base().metadata.tables[entity_type_table_name]
+    """Resolve a frontend type hint to its actual database ID and name.
 
-    try:
-        stmt = SELECT_STATEMENT(entity_type_table).where(
-            entity_type_table.c.id == entity_type_id
-        )
-        result = session.execute(stmt).first()
+    Do not commit here: feedback replacements must remain atomic.
+    """
+    table = get_base().metadata.tables[get_complete_table_name("entity_type")]
+    name = type_name.strip() if type_name else None
 
-        if result is not None:
-            return True, result._mapping["name"]
+    if entity_type_id >= 0:
+        existing = session.execute(
+            SELECT_STATEMENT(table.c.id, table.c.name).where(
+                table.c.id == entity_type_id
+            )
+        ).first()
+        if existing is not None and (not name or existing.name == name):
+            return existing.id, existing.name
 
-        if type_name is None:
-            return False, f"Entity type id {entity_type_id} does not exist and no type_name was provided."
+    if not name:
+        raise ValueError(f"Unknown entity type: {entity_type_id}; provide type_name")
 
-        insert_stmt = entity_type_table.insert().values(
-            id=entity_type_id,
-            name=type_name,
-            user_id=user_id,
-        )
-        session.execute(insert_stmt)
-        session.commit()
+    # The submitted ID may be temporary, stale, or assigned to another type.
+    by_name = SELECT_STATEMENT(table.c.id, table.c.name).where(table.c.name == name)
+    existing = session.execute(by_name).first()
+    if existing is not None:
+        return existing.id, existing.name
 
-        return True, type_name
-
-    except Exception:
-        session.rollback()
-        err_msg = (
-            f"Failed to find/create type id {entity_type_id} "
-            f"in table {entity_type_table_name} due to error:\n"
-            f"{traceback.format_exc()}"
-        )
-        return False, err_msg
+    # Let PostgreSQL allocate the ID. Handle concurrent creation by name.
+    created = session.execute(
+        INSERT_STATEMENT(table).values(name=name, user_id=user_id)
+        .on_conflict_do_nothing(index_elements=["name"])
+        .returning(table.c.id, table.c.name)
+    ).first()
+    if created is None:
+        created = session.execute(by_name).one()
+    return created.id, created.name
 
 def record_user_node_info(node_info, request_additional_data, session : Session):
     # Ensure that we have the required metadata fields
@@ -896,13 +897,17 @@ def record_user_node_info(node_info, request_additional_data, session : Session)
     curr_entity_type_id = node_info["type"]
     curr_entity_type_name = node_info.get("type_name")
     request_additional_data.pop("curr_entity_type_id", None)
-    success, entity_type_name = get_entity_type_text(
-        curr_entity_type_id, session,
-        type_name=curr_entity_type_name,
-        user_id=request_additional_data.get("user_id"),
-    )
-    if not success:
-        return success, entity_type_name
+    try:
+        curr_entity_type_id, entity_type_name = resolve_feedback_entity_type(
+            curr_entity_type_id, session,
+            type_name=curr_entity_type_name,
+            user_id=request_additional_data.get("user_id"),
+        )
+    except ValueError as exc:
+        return False, str(exc)
+    except Exception:
+        session.rollback()
+        return False, f"Failed to resolve entity type: {traceback.format_exc()}"
 
     macrostrat_terms_id = (
         node_info.get("macrostrat_terms_id")
@@ -1196,11 +1201,8 @@ def overwrite_feedback_run(
         paragraph = session.execute(SELECT_STATEMENT(sources.c.paragraph_text).where(
             sources.c.id == run["source_text_id"]
         )).scalar_one()
-        entity_types = feedback_table("entity_type")
         relationship_types = feedback_table("relationship_type")
-        type_names = dict(session.execute(SELECT_STATEMENT(entity_types.c.id, entity_types.c.name).where(
-            entity_types.c.id.in_({n.type for n in payload.nodes})
-        )).all())
+        resolved_types = {}
         explicit_relationship_ids = {
             e.relationship_type_id for e in payload.edges
             if e.relationship_type_id is not None
@@ -1222,18 +1224,15 @@ def overwrite_feedback_run(
             start, end = node.txt_range[0]
             if not (0 <= start < end <= len(paragraph)) or paragraph[start:end] != node.name:
                 raise HTTPException(422, f"Node {node.id}: range must exactly match its name")
-            if node.type not in type_names:
-                if not node.type_name or not node.type_name.strip():
-                    raise HTTPException(422, f"Unknown entity type: {node.type}; provide type_name")
-                # Match save's custom-type support, within this transaction.
-                session.execute(INSERT_STATEMENT(entity_types).values(
-                    id=node.type, name=node.type_name, user_id=creator_user_id,
-                ).on_conflict_do_nothing(index_elements=["id"]))
-                type_names[node.type] = session.execute(
-                    SELECT_STATEMENT(entity_types.c.name).where(entity_types.c.id == node.type)
-                ).scalar_one()
+            try:
+                resolved_types[str(node.id)] = resolve_feedback_entity_type(
+                    node.type, session,
+                    type_name=node.type_name,
+                    user_id=creator_user_id,
+                )
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
 
-        nodes_by_id = {str(node.id): node for node in payload.nodes}
         inferred_types = {}
         resolved_edges = []
         seen_edges = set()
@@ -1243,18 +1242,18 @@ def overwrite_feedback_run(
                 if relationship_type_id not in valid_relationships:
                     raise HTTPException(422, f"Unknown relationship type: {relationship_type_id}")
             else:
-                source_type = type_names[nodes_by_id[str(edge.source)].type]
-                dest_type = type_names[nodes_by_id[str(edge.dest)].type]
+                source_type_id, source_type = resolved_types[str(edge.source)]
+                dest_type_id, dest_type = resolved_types[str(edge.dest)]
                 relationship_name = f"{source_type}_to_{dest_type}"
-                if relationship_name not in inferred_types:
+                relationship_key = (relationship_name, source_type_id, dest_type_id)
+                if relationship_key not in inferred_types:
                     relationship_type_id = ensure_relationship_type(
                         session, relationship_types, relationship_name,
-                        nodes_by_id[str(edge.source)].type,
-                        nodes_by_id[str(edge.dest)].type,
+                        source_type_id, dest_type_id,
                         user_id=creator_user_id,
                     )
-                    inferred_types[relationship_name] = relationship_type_id
-                relationship_type_id = inferred_types[relationship_name]
+                    inferred_types[relationship_key] = relationship_type_id
+                relationship_type_id = inferred_types[relationship_key]
 
             # Explicit and inferred IDs can resolve to the same relationship.
             key = (str(edge.source), str(edge.dest), relationship_type_id)
@@ -1271,7 +1270,7 @@ def overwrite_feedback_run(
         for node in payload.nodes:
             start, end = node.txt_range[0]
             node_ids[str(node.id)] = session.execute(entities.insert().values(
-                run_id=run_id, name=node.name, entity_type_id=node.type,
+                run_id=run_id, name=node.name, entity_type_id=resolved_types[str(node.id)][0],
                 start_index=start, end_index=end, str_match_type="provided",
                 macrostrat_terms_id=node.macrostrat_terms_id,
             ).returning(entities.c.id)).scalar_one()
